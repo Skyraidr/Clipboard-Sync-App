@@ -35,6 +35,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
+import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.camera.lifecycle.ProcessCameraProvider;
 import androidx.core.app.ActivityCompat;
@@ -66,6 +67,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 
 
 public class MainActivity extends AppCompatActivity {
@@ -89,8 +91,21 @@ public class MainActivity extends AppCompatActivity {
 
     // Thread-safe: read by background send threads while the UI may add/remove devices
     private final List<DeviceInfo> savedDevices = new CopyOnWriteArrayList<>();
-    private ServerSocket serverSocket;
-    private boolean isServerRunning = false;
+
+    // One receiver per app process. Static because the process outlives this screen (see KeepAliveService),
+    // and a reopened screen must not try to open port 8888 a second time.
+    private static final int RECEIVE_STALL_MS = 10000; // Give up on a sender that vanished mid-transfer
+    private static boolean serverStarted = false;
+    private static volatile Boolean serverReady = null; // null = still starting
+
+    // --- SENDING ---
+    private static final int SEND_ATTEMPTS = 4;
+    private static final int SEND_RETRY_DELAY_MS = 4000;  // Desktops announce their address every 3s
+    private static final int DELIVERY_REPLY_MS = 15000;   // Time the other device gets to save what it received
+    private static final AtomicInteger sendCounter = new AtomicInteger();
+
+    private static final int REQUEST_STORAGE = 101;
+    private static final int REQUEST_NOTIFICATIONS = 102;
 
     // --- QR PAIRING ---
     private static final int TYPE_PAIR = 5;      // Phone -> Desktop: "I scanned your QR code". Data = phone name
@@ -309,6 +324,7 @@ public class MainActivity extends AppCompatActivity {
         scrollView.addView(layout);
         setContentView(scrollView);
         liveInstance = this;
+        showServerState();
 
         // Warm up CameraX in the background so the QR scanner opens instantly
         try {
@@ -324,6 +340,7 @@ public class MainActivity extends AppCompatActivity {
                 savedDevices.add(new DeviceInfo(name, ip));
                 saveDevices();
                 refreshDeviceListUI();
+                keepRunningInBackground();
                 deviceNameInput.setText("");
                 deviceIpInput.setText("");
                 try {
@@ -392,7 +409,7 @@ public class MainActivity extends AppCompatActivity {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
                     != PackageManager.PERMISSION_GRANTED) {
                 ActivityCompat.requestPermissions(this,
-                        new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, 101);
+                        new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQUEST_STORAGE);
             }
         }
     }
@@ -440,7 +457,10 @@ public class MainActivity extends AppCompatActivity {
             checkBox.setText(device.name + " (" + device.ip + ")");
             checkBox.setTextColor(Color.WHITE);
             checkBox.setChecked(device.selected);
-            checkBox.setOnCheckedChangeListener((btn, isChecked) -> device.selected = isChecked);
+            checkBox.setOnCheckedChangeListener((btn, isChecked) -> {
+                device.selected = isChecked;
+                saveDevices(); // Remember the tick for next time
+            });
             LinearLayout.LayoutParams checkParams = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
             checkBox.setLayoutParams(checkParams);
 
@@ -514,35 +534,43 @@ public class MainActivity extends AppCompatActivity {
 
     // --- RECEIVER LOGIC (MOBILE TO MOBILE) ---
     private void startReceiverServer() {
-        if (isServerRunning) return;
+        synchronized (MainActivity.class) {
+            if (serverStarted) return;
+            serverStarted = true;
+        }
         new Thread(() -> {
-            try {
-                serverSocket = new ServerSocket(8888);
-                isServerRunning = true;
-
-                new Handler(Looper.getMainLooper()).post(() -> {
-                    if (statusTextView == null) return; // Started from a share, no UI
-                    statusTextView.setText("Receiver Status: Ready (Listening on Port 8888)");
-                    statusTextView.setTextColor(Color.GREEN);
-                });
-
-                while (isServerRunning) {
-                    try {
-                        Socket client = serverSocket.accept();
-                        handleIncomingData(client);
-                    } catch (IOException e) {
-                        e.printStackTrace();
+            while (true) {
+                try (ServerSocket server = new ServerSocket(PairingQr.PORT)) {
+                    setServerReady(true);
+                    while (true) {
+                        Socket client = server.accept();
+                        // One at a time, so things land on the clipboard in the order they were sent
+                        MainActivity live = liveInstance;
+                        (live != null ? live : this).handleIncomingData(client);
                     }
+                } catch (IOException e) {
+                    e.printStackTrace();
+                    setServerReady(false);
                 }
-            } catch (IOException e) {
-                e.printStackTrace();
-                new Handler(Looper.getMainLooper()).post(() -> {
-                    if (statusTextView == null) return; // Started from a share, no UI
-                    statusTextView.setText("Receiver Status: Error (Port 8888 Busy)");
-                    statusTextView.setTextColor(Color.RED);
-                });
+                SystemClock.sleep(3000); // Then try again instead of staying unreachable
             }
         }).start();
+    }
+
+    private static void setServerReady(boolean ready) {
+        serverReady = ready;
+        new Handler(Looper.getMainLooper()).post(() -> {
+            MainActivity live = liveInstance;
+            if (live != null) live.showServerState();
+        });
+    }
+
+    private void showServerState() {
+        Boolean ready = serverReady;
+        if (statusTextView == null || ready == null) return; // No UI (started from a share), or still starting
+        statusTextView.setText(ready ? "Receiver Status: Ready (Listening on Port 8888)"
+                                     : "Receiver Status: Error (Port 8888 Busy) - retrying...");
+        statusTextView.setTextColor(ready ? Color.GREEN : Color.RED);
     }
 
     // Deletes the previously synchronized file to save storage
@@ -564,6 +592,9 @@ public class MainActivity extends AppCompatActivity {
         try (Socket socket = client;
              DataInputStream in = new DataInputStream(socket.getInputStream())) {
 
+            // Without this, one connection cut off halfway (Wi-Fi dropped, laptop asleep) would block
+            // everything sent after it until the app is restarted
+            socket.setSoTimeout(RECEIVE_STALL_MS);
             int type;
             try {
                 type = in.readInt();
@@ -797,6 +828,7 @@ public class MainActivity extends AppCompatActivity {
         DeviceInfo.upsertPaired(savedDevices, peerName, ip, info.id);
         saveDevices();
         if (deviceListLayout != null) refreshDeviceListUI();
+        keepRunningInBackground();
         LanPresence.poke(); // Announce ourselves right away
 
         if (lastPairAckTime >= pairStartedAt) {
@@ -893,6 +925,7 @@ public class MainActivity extends AppCompatActivity {
         saveDeviceList(p, devices);
         if (live != null) {
             if (live.deviceListLayout != null) live.refreshDeviceListUI();
+            live.keepRunningInBackground();
             if (live.myQrDialog != null) live.myQrDialog.dismiss(); // Done - no need to keep showing the code
             if (live.statusTextView != null) {
                 live.statusTextView.setText("✅ Paired with " + name);
@@ -1032,6 +1065,7 @@ public class MainActivity extends AppCompatActivity {
     protected void onStart() {
         super.onStart();
         LanPresence.setForeground(true);
+        keepRunningInBackground();
         if (myIpTextView != null) myIpTextView.setText("My IP: " + getLocalIpAddress());
     }
 
@@ -1039,6 +1073,32 @@ public class MainActivity extends AppCompatActivity {
     protected void onStop() {
         super.onStop();
         LanPresence.setForeground(false);
+    }
+
+    // Android freezes apps shortly after they leave the screen, which silently drops the connection.
+    // A foreground service (with its small notification) keeps this one reachable.
+    private void keepRunningInBackground() {
+        if (savedDevices.isEmpty()) return; // Nothing to stay connected to yet
+        KeepAliveService.start(this);
+
+        // The service also runs without this permission, but then its notification (with "Turn off") is hidden
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                && !prefs.getBoolean("AskedNotifications", false)
+                && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED) {
+            prefs.edit().putBoolean("AskedNotifications", true).apply(); // Ask only once
+            ActivityCompat.requestPermissions(this,
+                    new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQUEST_NOTIFICATIONS);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQUEST_NOTIFICATIONS && grantResults.length > 0
+                && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            KeepAliveService.start(this); // Post the notification again, now that it can be shown
+        }
     }
 
     private String getPhoneName() {
@@ -1247,32 +1307,80 @@ public class MainActivity extends AppCompatActivity {
         }).start();
     }
 
+    // Sends to every ticked device. A device that can't be reached gets a few more tries, because it may
+    // just have changed address: we announce ourselves, it answers, and its saved IP is updated.
     private void sendToAllDevices(int type, byte[] data) {
-        boolean anySent = false;
+        final int sendNumber = sendCounter.incrementAndGet();
+        List<DeviceInfo> remaining = new ArrayList<>();
         for (DeviceInfo device : savedDevices) {
-            if (device.selected) {
-                sendToIp(device.ip, type, data);
-                anySent = true;
+            if (device.selected) remaining.add(device);
+        }
+        if (remaining.isEmpty()) {
+            showToast("No devices selected! Tick one in the app first.");
+            return;
+        }
+
+        for (int attempt = 1; ; attempt++) {
+            List<DeviceInfo> failed = new ArrayList<>();
+            for (DeviceInfo device : remaining) {
+                if (!sendToIp(currentIp(device), type, data)) failed.add(device);
             }
+            if (failed.isEmpty()) {
+                if (attempt > 1) showToast("Sent!");
+                return;
+            }
+            remaining = failed;
+            if (attempt == SEND_ATTEMPTS) break;
+
+            if (attempt == 1) showToast("Can't reach " + namesOf(failed) + " - trying again...");
+            LanPresence.poke();
+            SystemClock.sleep(SEND_RETRY_DELAY_MS);
+            // Don't let an old text overwrite something sent after it
+            if (type == 1 && sendCounter.get() != sendNumber) return;
         }
-        if (!anySent) {
-            new Handler(Looper.getMainLooper()).post(() ->
-                    Toast.makeText(getApplicationContext(), "No devices selected!", Toast.LENGTH_SHORT).show()
-            );
-        }
+        showToast("Not sent: can't reach " + namesOf(remaining) + ". Is Clipboard Sync open there, on the same Wi-Fi?");
     }
 
-    private void sendToIp(String ip, int type, byte[] data) {
-        try {
-            Socket socket = new Socket(ip, 8888);
+    // When opened from a share this screen has its own copy of the list, so use the address saved last
+    private String currentIp(DeviceInfo device) {
+        if (device.id != null) {
+            for (DeviceInfo saved : loadDeviceList(prefs)) {
+                if (device.id.equals(saved.id)) return saved.ip;
+            }
+        }
+        return device.ip;
+    }
+
+    private static String namesOf(List<DeviceInfo> devices) {
+        List<String> names = new ArrayList<>();
+        for (DeviceInfo d : devices) names.add(d.name);
+        return String.join(", ", names);
+    }
+
+    private void showToast(String message) {
+        new Handler(Looper.getMainLooper()).post(() ->
+                Toast.makeText(getApplicationContext(), message, Toast.LENGTH_LONG).show());
+    }
+
+    /** Returns true only once the other device has read the whole message. */
+    private static boolean sendToIp(String ip, int type, byte[] data) {
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(ip, PairingQr.PORT), 3000);
             DataOutputStream out = new DataOutputStream(socket.getOutputStream());
             out.writeInt(type);
             out.writeInt(data.length);
             out.write(data);
             out.flush();
-            socket.close();
+
+            // The receiver closes the connection after reading everything: wait for that as proof of delivery
+            socket.shutdownOutput();
+            socket.setSoTimeout(DELIVERY_REPLY_MS);
+            InputStream in = socket.getInputStream();
+            while (in.read() != -1) { }
+            return true;
         } catch (Exception e) {
             e.printStackTrace();
+            return false;
         }
     }
 

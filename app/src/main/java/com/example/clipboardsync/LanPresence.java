@@ -225,6 +225,7 @@ final class LanPresence {
             try {
                 s.receive(packet);
             } catch (IOException e) {
+                try { Thread.sleep(1000); } catch (InterruptedException ie) { return; } // Don't spin if it keeps failing
                 continue;
             }
             try {

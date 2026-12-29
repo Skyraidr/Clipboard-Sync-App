@@ -5,7 +5,7 @@ import java.util.List;
 /**
  * A saved target device (a desktop or another phone). Plain Java so the matching rules can be unit tested.
  *
- * Saved as "name|ip" or "name|ip|id". The id is the device's permanent id: it comes from the QR code or
+ * Saved as "name|ip", "name|ip|id" or, when it is unticked, "name|ip|id|0" (id may be empty). The id is the device's permanent id: it comes from the QR code or
  * the pairing message, or is learned from presence beacons, and lets us follow the device when its IP changes.
  */
 final class DeviceInfo {
@@ -28,7 +28,9 @@ final class DeviceInfo {
     }
 
     String serialize() {
-        return id == null ? name + "|" + ip : name + "|" + ip + "|" + id;
+        String saved = id == null ? name + "|" + ip : name + "|" + ip + "|" + id;
+        if (selected) return saved;
+        return saved + (id == null ? "||0" : "|0");
     }
 
     /** Returns null for unreadable entries. Entries saved by older versions have no id. */
@@ -36,7 +38,9 @@ final class DeviceInfo {
         if (saved == null) return null;
         String[] parts = saved.split("\\|");
         if (parts.length < 2) return null;
-        return new DeviceInfo(parts[0], parts[1], parts.length >= 3 ? parts[2] : null);
+        DeviceInfo device = new DeviceInfo(parts[0], parts[1], parts.length >= 3 ? parts[2] : null);
+        device.selected = parts.length < 4 || !"0".equals(parts[3]); // Entries from older versions have no tick saved
+        return device;
     }
 
     static boolean isValidId(String id) {
