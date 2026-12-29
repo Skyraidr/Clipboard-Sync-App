@@ -1,6 +1,7 @@
 package com.example.clipboardsync;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
@@ -28,6 +29,35 @@ public class DeviceInfoTest {
         assertEquals("abc123", DeviceInfo.parse("PC|192.168.1.2|abc123").id);
         assertNull(DeviceInfo.parse("PC|192.168.1.2|bad id!").id);
         assertNull(DeviceInfo.parse("garbage"));
+    }
+
+    @Test
+    public void remembersTickAcrossSaveAndLoad() {
+        for (String id : new String[]{"abc123", null}) {
+            DeviceInfo d = new DeviceInfo("PC", "192.168.1.2", id);
+            d.selected = false;
+            DeviceInfo loaded = DeviceInfo.parse(d.serialize());
+            assertFalse(loaded.selected);
+            assertEquals("192.168.1.2", loaded.ip);
+            assertEquals(id, loaded.id);
+
+            loaded.selected = true;
+            assertTrue(DeviceInfo.parse(loaded.serialize()).selected);
+        }
+    }
+
+    @Test
+    public void devicesSavedByOlderVersionsStayTicked() {
+        assertTrue(DeviceInfo.parse("PC|192.168.1.2").selected);
+        assertTrue(DeviceInfo.parse("PC|192.168.1.2|abc123").selected);
+    }
+
+    @Test
+    public void autoReconnectDoesNotTickADevice() {
+        List<DeviceInfo> list = new ArrayList<>();
+        list.add(DeviceInfo.parse("PC|192.168.1.2|desk1|0"));
+        assertNotNull(DeviceInfo.applyPeerSeen(list, "desk1", "PC", "192.168.1.9"));
+        assertEquals("PC|192.168.1.9|desk1|0", list.get(0).serialize());
     }
 
     @Test
